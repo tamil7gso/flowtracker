@@ -20,8 +20,8 @@ sys.stdout.reconfigure(encoding='utf-8')
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, 'flowtrack.db')
-HOST = '127.0.0.1'
-PORT = 5000
+HOST = os.environ.get('HOST', '0.0.0.0')
+PORT = int(os.environ.get('PORT', 5000))
 
 SALT = "flowtrack_secure_salt_2026_"
 
@@ -508,8 +508,8 @@ def run_server():
     try:
         httpd = HTTPServer(server_address, FlowTrackRequestHandler)
     except OSError:
-        # If port 5000 is occupied, try 5001
-        fallback_port = 5001
+        # If designated port is occupied, try next port
+        fallback_port = PORT + 1
         server_address = (HOST, fallback_port)
         httpd = HTTPServer(server_address, FlowTrackRequestHandler)
 
@@ -518,6 +518,7 @@ def run_server():
     print("=" * 60)
     print(f"🌿 FlowTrack Database Server Running!")
     print(f"📁 SQLite Database : {DB_PATH}")
+    print(f"🌐 Host/Port       : {HOST}:{actual_port}")
     print(f"🌐 Web Application : {url}")
     print(f"🔒 REST API Active : {url}/api/db/status")
     print("=" * 60)
