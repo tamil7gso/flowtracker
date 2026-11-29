@@ -79,10 +79,12 @@ async function storageDelete(key) {
 const DB_API_BASE = (typeof window !== 'undefined' && window.location && window.location.protocol.startsWith('http')) 
   ? window.location.origin 
   : 'http://127.0.0.1:5000';
+const SYNC_CLIENT_ID = 'ft_' + Math.random().toString(36).slice(2) + '_' + Date.now().toString(36);
 
 const FlowTrackDB = {
   connected: false,
   apiBase: DB_API_BASE,
+  lastUpdatedAt: '',
 
   async checkStatus() {
     try {
@@ -107,34 +109,9 @@ const FlowTrackDB = {
   },
 
   updateUiStatus(dbInfo) {
-    const badge = document.getElementById('topbarDbBadge');
-    const badgeTxt = document.getElementById('topbarDbStatusText');
-    const loginInd = document.getElementById('loginDbText');
-    const dbPill = document.getElementById('dbStatusPill');
-
-    if (this.connected && dbInfo) {
-      if (badge) {
-        badge.className = 'topbar-db-badge online';
-        badge.title = `SQLite Database: ${dbInfo.db_file} (${dbInfo.users_count} user${dbInfo.users_count === 1 ? '' : 's'})`;
-      }
-      if (badgeTxt) badgeTxt.textContent = `SQLite: Connected`;
-      if (loginInd) loginInd.textContent = `SQLite Database (${dbInfo.db_file}) Active`;
-      if (dbPill) {
-        dbPill.className = 'db-status-pill online';
-        dbPill.textContent = `🟢 Connected (${dbInfo.users_count} users)`;
-      }
-    } else {
-      if (badge) {
-        badge.className = 'topbar-db-badge offline';
-        badge.title = 'Local storage mode. Run start_server.bat to connect SQLite database.';
-      }
-      if (badgeTxt) badgeTxt.textContent = `Local Mode`;
-      if (loginInd) loginInd.textContent = `Local Storage (Start server for SQLite)`;
-      if (dbPill) {
-        dbPill.className = 'db-status-pill offline';
-        dbPill.textContent = `🟡 Local Cache Mode`;
-      }
-    }
+    // Backend connection state is tracked internally via this.connected
+    // without exposing technical/developer storage indicators in the UI.
+    void dbInfo;
   },
 
   async login(username, password) {
@@ -239,31 +216,53 @@ const FlowTrackDB = {
           'Content-Type': 'application/json',
           'X-Session-Token': token || ''
         },
-        body: JSON.stringify({ username, state: stateObj })
+        body: JSON.stringify({ username, state: stateObj, clientId: SYNC_CLIENT_ID })
       });
-      return res.ok;
+      if (res.ok) {
+        try {
+          const data = await res.json();
+          if (data && data.updated_at) this.lastUpdatedAt = data.updated_at;
+        } catch (e) {}
+        return true;
+      }
+      return false;
     } catch (e) {
       return false;
     }
   },
 
-  async loadState(username) {
+  async loadState(username, since = '') {
     if (!this.connected) await this.checkStatus();
     if (!this.connected) return null;
 
     const token = sessionStorage.getItem('flowtrack_db_token') || localStorage.getItem('flowtrack_db_token');
+    const sinceParam = since ? `&since=${encodeURIComponent(since)}` : '';
     try {
-      const res = await fetch(`${this.apiBase}/api/user/state?username=${encodeURIComponent(username)}`, {
+      const res = await fetch(`${this.apiBase}/api/user/state?username=${encodeURIComponent(username)}${sinceParam}`, {
+        cache: 'no-store',
         headers: { 'X-Session-Token': token || '' }
       });
       if (res.ok) {
         const data = await res.json();
-        return data.state;
+        if (data && data.updated_at) this.lastUpdatedAt = data.updated_at;
+        if (data && data.unchanged) return { __unchanged: true };
+        return data.state || null;
       }
     } catch (e) {
       return null;
     }
     return null;
+  },
+
+  async logout() {
+    const token = sessionStorage.getItem('flowtrack_db_token') || localStorage.getItem('flowtrack_db_token');
+    if (!token || !this.connected) return;
+    try {
+      await fetch(`${this.apiBase}/api/logout`, {
+        method: 'POST',
+        headers: { 'X-Session-Token': token }
+      });
+    } catch (e) {}
   },
 
   async getUsers() {
@@ -358,13 +357,66 @@ async function loadState() {
   return false;
 }
 
+function createCleanState(userObj = {}) {
+  return {
+    user: {
+      username: userObj.username || 'michal_masiak',
+      name: userObj.name || userObj.username || 'Michał Masiak',
+      email: userObj.email || `${userObj.username || 'user'}@flowtrack.local`,
+      role: userObj.role || userObj.status || 'Focus Champion',
+      status: userObj.status || userObj.role || 'Focus Champion',
+      password: userObj.password || '13579',
+      avatar: userObj.avatar || '⚡',
+      avatarPhoto: userObj.avatarPhoto || null,
+      logoImage: userObj.logoImage || null,
+      logoIcon: userObj.logoIcon || '🌿',
+      remember: true,
+      timeFormat: '12',
+      checkSounds: true,
+      autoCheckPrompt: true
+    },
+    goals: {},
+    habits: [],
+    dashHabits: [],
+    points: 0,
+    lastResetDate: todayKey(),
+    timetable: undefined,
+    workoutPlan: undefined,
+    wellnessGuide: undefined,
+    wellnessChecks: {},
+    timeChecks: {},
+    timetableChecks: {},
+    dailyExerciseChecks: {},
+    dailyGroomingChecks: {},
+    todayWorkoutLogs: {},
+    todayGroomingLogs: {},
+    unlockedBadges: [],
+    onboarded: true,
+  };
+}
+
+let _cloudSaveChain = Promise.resolve();
+let _cloudSaveInFlight = false;
+
 async function saveState() {
   // 1. Instant local storage cache
   await storageSet(STATE_KEY, JSON.stringify(state));
 
-  // 2. Persist directly into SQLite database (flowtrack.db)
+  // 2. Persist directly into cloud/SQLite database in order
   if (FlowTrackDB.connected && state.user && state.user.username) {
-    FlowTrackDB.saveState(state.user.username, state);
+    const uname = state.user.username;
+    const snapshot = JSON.parse(JSON.stringify(state));
+    _cloudSaveChain = _cloudSaveChain.then(async () => {
+      _cloudSaveInFlight = true;
+      try {
+        await FlowTrackDB.saveState(uname, snapshot);
+      } finally {
+        _cloudSaveInFlight = false;
+      }
+    }).catch(() => {
+      _cloudSaveInFlight = false;
+    });
+    await _cloudSaveChain;
   }
 }
 
@@ -545,7 +597,7 @@ function toggleLoginPassword() {
   const eyeBtn = document.getElementById('loginEyeBtn');
   const eyeIcon = document.getElementById('loginEyeIcon');
   if (pwdField) pwdField.type = loginPasswordVisible ? 'text' : 'password';
-  if (eyeBtn) {
+  if (!eyeIcon && eyeBtn) {
     eyeBtn.textContent = loginPasswordVisible ? '🙈' : '👁';
   }
   if (eyeIcon) {
@@ -558,16 +610,24 @@ function toggleLoginPassword() {
 
 // ── USER IDENTITY & CUSTOMIZABLE DP / LOGO ───────────────────────
 
+function getUserInitial(name) {
+  const cleaned = String(name || '').trim();
+  if (!cleaned) return 'U';
+  const firstChar = cleaned.charAt(0).toUpperCase();
+  return /[A-Z0-9\p{L}]/u.test(firstChar) ? firstChar : 'U';
+}
+window.getUserInitial = getUserInitial;
+
 function renderUserIdentity() {
   if (!state.user) state.user = {};
-  const name = state.user.name || 'Michał Masiak';
+  const name = (state.user.name || state.user.username || 'User').trim();
   const role = state.user.role || state.user.status || 'Focus Champion';
-  const avatar = state.user.avatar || '⚡';
+  const initial = getUserInitial(name);
   const photo = state.user.avatarPhoto || null;
   const logoImg = state.user.logoImage || null;
   const logoIcon = state.user.logoIcon || '🌿';
 
-  // 1. Top-Right Profile Widget (Red Arrowed)
+  // 1. Top-Right Profile Widget
   const topName = document.getElementById('topUserName');
   const topRole = document.getElementById('topUserRole');
   const topAvatar = document.getElementById('topUserAvatar');
@@ -578,7 +638,7 @@ function renderUserIdentity() {
     if (photo) {
       topAvatar.innerHTML = `<img src="${photo}" class="top-dp-img" alt="${escHtml(name)}" />`;
     } else {
-      topAvatar.innerHTML = `<span class="avatar-text">${avatar}</span>`;
+      topAvatar.innerHTML = `<span class="avatar-text avatar-initial">${escHtml(initial)}</span>`;
     }
   }
 
@@ -588,7 +648,7 @@ function renderUserIdentity() {
     if (photo) {
       profDisplay.innerHTML = `<img src="${photo}" class="dp-large-img" alt="${escHtml(name)}" />`;
     } else {
-      profDisplay.innerHTML = avatar;
+      profDisplay.innerHTML = `<span class="avatar-initial">${escHtml(initial)}</span>`;
     }
   }
 
@@ -648,7 +708,7 @@ function renderUserIdentity() {
   if (sideName) sideName.textContent = name;
   if (sideAvatar) {
     if (photo) sideAvatar.innerHTML = `<img src="${photo}" style="width:100%;height:100%;object-fit:cover;border-radius:50%;" />`;
-    else sideAvatar.textContent = avatar;
+    else sideAvatar.innerHTML = `<span class="avatar-initial">${escHtml(initial)}</span>`;
   }
 }
 window.renderUserIdentity = renderUserIdentity;
@@ -689,7 +749,7 @@ function removeUserPhoto() {
   saveState();
   saveStoredAccount(state.user);
   renderUserIdentity();
-  showToast('Profile photo removed. Using avatar icon.');
+  showToast('Profile photo removed. Using initial avatar.');
 }
 window.removeUserPhoto = removeUserPhoto;
 
@@ -810,20 +870,16 @@ async function handleLogin(e) {
     };
     saveStoredAccount(newAccount);
 
-    state.user = state.user || {};
-    state.user.username = username;
-    state.user.name = displayName;
-    state.user.password = password;
-    state.user.role = 'Focus Champion';
-    state.user.status = 'Focus Champion';
-    state.user.remember = true;
+    state = createCleanState(newAccount);
+    seedDefaultTimetable();
 
     sessionStorage.setItem('flowtrack_session_active', 'true');
+    localStorage.setItem('flowtrack_session_active', 'true');
     localStorage.setItem('flowtrack_active_username', username);
-    saveState();
+    await saveState();
 
-    renderUserIdentity();
-    updateSidebarUserProfile();
+    renderAllAppViews();
+    startRealtimeSync();
 
     if (overlay) {
       overlay.classList.add('unlocking');
@@ -831,7 +887,7 @@ async function handleLogin(e) {
         overlay.style.display = 'none';
       }, 700);
     }
-    showToast(`🎉 Account saved to SQLite database! Welcome, @${username}!`);
+    showToast(`Account created! Welcome, @${username}!`);
     return false;
   }
 
@@ -849,8 +905,9 @@ async function handleLogin(e) {
 
   let isAuthenticated = false;
   let matchedUser = null;
+  let loadedCloudState = null;
 
-  // 1. Try SQLite Database Authentication
+  // 1. Try Cloud / SQLite Database Authentication
   if (!FlowTrackDB.connected) {
     await FlowTrackDB.checkStatus();
   }
@@ -860,12 +917,9 @@ async function handleLogin(e) {
       isAuthenticated = true;
       matchedUser = loginRes.user;
 
-      // Load user state from database
+      // Load user state from cloud database
       try {
-        const dbState = await FlowTrackDB.loadState(username);
-        if (dbState) {
-          state = { ...state, ...dbState };
-        }
+        loadedCloudState = await FlowTrackDB.loadState(matchedUser.username || username);
       } catch (e) {}
     } else if (loginRes && loginRes.error) {
       showError(loginRes.error);
@@ -899,26 +953,49 @@ async function handleLogin(e) {
   if (isAuthenticated) {
     clearError();
 
-    state.user = state.user || {};
-    if (matchedUser) {
-      state.user.username = matchedUser.username || username;
-      state.user.name = matchedUser.name || state.user.name || username;
-      state.user.password = matchedUser.password || password;
-      if (matchedUser.role) state.user.role = matchedUser.role;
-      if (matchedUser.avatar) state.user.avatar = matchedUser.avatar;
-      if (matchedUser.avatarPhoto !== undefined) state.user.avatarPhoto = matchedUser.avatarPhoto;
-      if (matchedUser.logoImage !== undefined) state.user.logoImage = matchedUser.logoImage;
-      if (matchedUser.logoIcon) state.user.logoIcon = matchedUser.logoIcon;
+    if (FlowTrackDB.connected && matchedUser) {
+      if (loadedCloudState && !loadedCloudState.__unchanged) {
+        state = {
+          ...createCleanState(matchedUser),
+          ...loadedCloudState,
+          user: {
+            ...createCleanState(matchedUser).user,
+            ...(loadedCloudState.user || {}),
+            ...matchedUser,
+            password: password
+          }
+        };
+      } else {
+        state = createCleanState({ ...matchedUser, password });
+        seedDefaultTimetable();
+      }
+    } else {
+      state.user = state.user || {};
+      if (matchedUser) {
+        state.user.username = matchedUser.username || username;
+        state.user.name = matchedUser.name || state.user.name || username;
+        state.user.password = matchedUser.password || password;
+        if (matchedUser.role) state.user.role = matchedUser.role;
+        if (matchedUser.avatar) state.user.avatar = matchedUser.avatar;
+        if (matchedUser.avatarPhoto !== undefined) state.user.avatarPhoto = matchedUser.avatarPhoto;
+        if (matchedUser.logoImage !== undefined) state.user.logoImage = matchedUser.logoImage;
+        if (matchedUser.logoIcon) state.user.logoIcon = matchedUser.logoIcon;
+      }
     }
 
     state.user.remember = true;
     sessionStorage.setItem('flowtrack_session_active', 'true');
     localStorage.setItem('flowtrack_session_active', 'true');
     localStorage.setItem('flowtrack_active_username', state.user.username);
-    saveState();
 
-    renderUserIdentity();
-    updateSidebarUserProfile();
+    if (FlowTrackDB.connected && loadedCloudState) {
+      await storageSet(STATE_KEY, JSON.stringify(state));
+    } else {
+      await saveState();
+    }
+
+    renderAllAppViews();
+    startRealtimeSync();
 
     if (overlay) {
       overlay.classList.add('unlocking');
@@ -961,10 +1038,15 @@ function guestLogin(provider) {
 }
 
 function handleLogout() {
+  stopRealtimeSync();
+  FlowTrackDB.logout();
   sessionStorage.removeItem('flowtrack_session_active');
   localStorage.removeItem('flowtrack_session_active');
   localStorage.removeItem('flowtrack_logged_in');
   sessionStorage.removeItem('flowtrack_logged_in');
+  sessionStorage.removeItem('flowtrack_db_token');
+  localStorage.removeItem('flowtrack_db_token');
+  localStorage.removeItem('flowtrack_active_username');
   const overlay = document.getElementById('loginOverlay');
   if (overlay) {
     overlay.style.display = 'flex';
@@ -983,6 +1065,117 @@ function handleLogout() {
   showToast('Habit Tracker locked 🔒');
 }
 
+function renderAllAppViews() {
+  renderUserIdentity();
+  renderDashboard();
+  renderTimetableSidebar();
+  renderTimetableSection();
+  renderWeeklyGridTimetable(currentTtGridFilter);
+  renderTodayWorkoutWidget();
+  renderWorkoutPlan();
+  renderWellnessGuide();
+  renderProfileSection();
+  checkBadges();
+  if (typeof refreshCurrent === 'function' && currentSection !== 'dashboard') {
+    refreshCurrent();
+  }
+}
+
+let _syncEventSource = null;
+let _syncPollTimer = null;
+let _syncListenersBound = false;
+let _pullInFlight = false;
+
+async function pullLatestCloudState() {
+  if (_pullInFlight || _cloudSaveInFlight) return;
+  if (!FlowTrackDB.connected) return;
+  const activeUsername = (state.user && state.user.username) || localStorage.getItem('flowtrack_active_username');
+  if (!activeUsername) return;
+  const isSessionActive = (sessionStorage.getItem('flowtrack_session_active') === 'true') ||
+                          (localStorage.getItem('flowtrack_session_active') === 'true');
+  if (!isSessionActive) return;
+
+  _pullInFlight = true;
+  try {
+    const res = await FlowTrackDB.loadState(activeUsername, FlowTrackDB.lastUpdatedAt || '');
+    if (!res || res.__unchanged) return;
+
+    const currentUserBackup = state.user || {};
+    state = {
+      ...createCleanState(currentUserBackup),
+      ...res,
+      user: {
+        ...createCleanState(currentUserBackup).user,
+        ...currentUserBackup,
+        ...(res.user || {})
+      }
+    };
+    await storageSet(STATE_KEY, JSON.stringify(state));
+    renderAllAppViews();
+  } catch (e) {
+  } finally {
+    _pullInFlight = false;
+  }
+}
+
+function stopRealtimeSync() {
+  if (_syncEventSource) {
+    try { _syncEventSource.close(); } catch (e) {}
+    _syncEventSource = null;
+  }
+  if (_syncPollTimer) {
+    clearInterval(_syncPollTimer);
+    _syncPollTimer = null;
+  }
+}
+
+function startRealtimeSync() {
+  stopRealtimeSync();
+  if (!FlowTrackDB.connected) return;
+  const isSessionActive = (sessionStorage.getItem('flowtrack_session_active') === 'true') ||
+                          (localStorage.getItem('flowtrack_session_active') === 'true');
+  if (!isSessionActive) return;
+
+  const token = sessionStorage.getItem('flowtrack_db_token') || localStorage.getItem('flowtrack_db_token');
+  if (typeof EventSource !== 'undefined' && token) {
+    try {
+      const streamUrl = `${FlowTrackDB.apiBase}/api/user/stream?token=${encodeURIComponent(token)}`;
+      _syncEventSource = new EventSource(streamUrl);
+      _syncEventSource.addEventListener('state_updated', (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || '{}');
+          if (payload.clientId && payload.clientId === SYNC_CLIENT_ID) return;
+        } catch (e) {}
+        pullLatestCloudState();
+      });
+    } catch (e) {}
+  }
+
+  _syncPollTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      pullLatestCloudState();
+    }
+  }, 5000);
+
+  if (!_syncListenersBound && typeof window !== 'undefined' && typeof document !== 'undefined') {
+    _syncListenersBound = true;
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') pullLatestCloudState();
+      });
+    }
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', () => pullLatestCloudState());
+      window.addEventListener('online', () => {
+        FlowTrackDB.checkStatus().then(() => {
+          startRealtimeSync();
+          pullLatestCloudState();
+        });
+      });
+    }
+  }
+}
+
 function checkAutoLogin() {
   const overlay = document.getElementById('loginOverlay');
   if (!overlay) return;
@@ -993,6 +1186,7 @@ function checkAutoLogin() {
     overlay.style.display = 'none';
     renderUserIdentity();
     updateSidebarUserProfile();
+    startRealtimeSync();
   } else {
     overlay.style.display = 'flex';
     overlay.classList.remove('unlocking');
@@ -1124,6 +1318,147 @@ function recalcPoints() {
 const toastEl = document.getElementById('toast');
 let toastTimer;
 
+let pendingResetMode = null;
+
+function openResetDataModal() {
+  pendingResetMode = null;
+  const modal = document.getElementById('resetDataModalOverlay');
+  const titleEl = document.getElementById('resetModalTitle');
+  const stepOptions = document.getElementById('resetStepOptions');
+  const stepConfirm = document.getElementById('resetStepConfirm');
+  if (titleEl) titleEl.textContent = 'Reset Data';
+  if (stepOptions) stepOptions.style.display = 'block';
+  if (stepConfirm) stepConfirm.style.display = 'none';
+  if (modal) modal.classList.add('open');
+}
+
+function closeResetDataModal() {
+  pendingResetMode = null;
+  const modal = document.getElementById('resetDataModalOverlay');
+  if (modal) modal.classList.remove('open');
+}
+
+function selectResetOption(mode) {
+  pendingResetMode = mode;
+  const titleEl = document.getElementById('resetModalTitle');
+  const stepOptions = document.getElementById('resetStepOptions');
+  const stepConfirm = document.getElementById('resetStepConfirm');
+  const headingEl = document.getElementById('resetConfirmHeading');
+  const subEl = document.getElementById('resetConfirmSub');
+  const btnEl = document.getElementById('resetConfirmBtn');
+
+  if (mode === 'full') {
+    if (titleEl) titleEl.textContent = 'Full Reset';
+    if (headingEl) headingEl.textContent = 'Are you sure you want to completely reset your data?';
+    if (subEl) subEl.textContent = 'This action cannot be undone.';
+    if (btnEl) btnEl.textContent = 'Confirm Full Reset';
+  } else if (mode === 'goals') {
+    if (titleEl) titleEl.textContent = 'Reset Goals Only';
+    if (headingEl) headingEl.textContent = 'Are you sure you want to reset your goals?';
+    if (subEl) subEl.textContent = 'Your habits, timetable, and profile information will remain untouched.';
+    if (btnEl) btnEl.textContent = 'Confirm Reset';
+  } else if (mode === 'timetable') {
+    if (titleEl) titleEl.textContent = 'Reset Timetable Only';
+    if (headingEl) subEl.textContent = 'Your goals, habits, and profile information will remain untouched.';
+    if (headingEl) headingEl.textContent = 'Are you sure you want to reset your timetable?';
+    if (btnEl) btnEl.textContent = 'Confirm Reset';
+  }
+
+  if (stepOptions) stepOptions.style.display = 'none';
+  if (stepConfirm) stepConfirm.style.display = 'block';
+}
+
+function backToResetOptions() {
+  pendingResetMode = null;
+  const titleEl = document.getElementById('resetModalTitle');
+  const stepOptions = document.getElementById('resetStepOptions');
+  const stepConfirm = document.getElementById('resetStepConfirm');
+  if (titleEl) titleEl.textContent = 'Reset Data';
+  if (stepOptions) stepOptions.style.display = 'block';
+  if (stepConfirm) stepConfirm.style.display = 'none';
+}
+
+async function executeScopedReset() {
+  const mode = pendingResetMode;
+  if (!mode) return;
+
+  if (mode === 'full') {
+    const preservedUser = state.user ? { ...state.user } : {
+      username: 'michal_masiak',
+      name: 'Michał Masiak',
+      password: '13579',
+      avatarPhoto: null,
+      logoImage: null,
+      logoIcon: '🌿',
+      remember: true
+    };
+    state = {
+      user: preservedUser,
+      goals: {},
+      habits: [],
+      dashHabits: [],
+      points: 0,
+      lastResetDate: todayKey(),
+      timetable: { Sunday: [], Monday: [], Tuesday: [], Wednesday: [], Thursday: [], Friday: [], Saturday: [] },
+      timetableReset: true,
+      workoutPlan: [],
+      wellnessGuide: {},
+      wellnessChecks: {},
+      timeChecks: {},
+      timetableChecks: {},
+      dailyExerciseChecks: {},
+      dailyGroomingChecks: {},
+      todayWorkoutLogs: {},
+      todayGroomingLogs: {},
+      unlockedBadges: [],
+      onboarded: true,
+    };
+    await saveState();
+    calDate = new Date();
+    selectedCalKey = todayKey();
+    closeResetDataModal();
+    renderTimetableSidebar();
+    renderTimetableSection();
+    renderWeeklyGridTimetable(currentTtGridFilter);
+    renderDashboard();
+    refreshCurrent();
+    showToast('All your account data has been reset.');
+  } else if (mode === 'goals') {
+    state.goals = {};
+    recalcPoints();
+    await saveState();
+    closeResetDataModal();
+    renderGoals(false);
+    renderDashboard();
+    if (currentSection === 'calendar') renderCalendar();
+    if (currentSection === 'stats') renderStats();
+    if (currentSection === 'rewards') renderRewards();
+    showToast('Your daily goals have been reset.');
+  } else if (mode === 'timetable') {
+    state.timetable = { Sunday: [], Monday: [], Tuesday: [], Wednesday: [], Thursday: [], Friday: [], Saturday: [] };
+    state.timetableChecks = {};
+    state.timeChecks = {};
+    state.timetableReset = true;
+    await saveState();
+    closeResetDataModal();
+    renderTimetableSidebar();
+    renderTimetableSection();
+    renderWeeklyGridTimetable(currentTtGridFilter);
+    if (currentSection === 'calendar') renderCalendar();
+    showToast('Your timetable has been reset.');
+  }
+}
+
+window.openResetDataModal = openResetDataModal;
+window.closeResetDataModal = closeResetDataModal;
+window.selectResetOption = selectResetOption;
+window.backToResetOptions = backToResetOptions;
+window.executeScopedReset = executeScopedReset;
+
+document.getElementById('resetDataModalOverlay')?.addEventListener('click', e => {
+  if (e.target === document.getElementById('resetDataModalOverlay')) closeResetDataModal();
+});
+
 function showToast(msg, duration = 3000) {
   if (!toastEl) return;
   toastEl.textContent = msg;
@@ -1137,10 +1472,18 @@ function showToast(msg, duration = 3000) {
 const navItems = document.querySelectorAll('.nav-item');
 const sections = document.querySelectorAll('.section');
 let currentSection = 'dashboard';
+let navHistory = [];
 
-function navigate(sectionId) {
+function navigate(sectionId, options = {}) {
+  if (!options.isBack && sectionId && sectionId !== currentSection) {
+    if (navHistory[navHistory.length - 1] !== currentSection) {
+      navHistory.push(currentSection);
+      if (navHistory.length > 30) navHistory.shift();
+    }
+  }
   currentSection = sectionId;
   navItems.forEach(n => n.classList.toggle('active', n.dataset.section === sectionId));
+  document.querySelectorAll('.mobile-nav-btn').forEach(btn => btn.classList.toggle('active', btn.dataset.section === sectionId));
   sections.forEach(s => s.classList.toggle('active', s.id === `section-${sectionId}`));
 
   const topSecName = document.getElementById('topbarActiveSection');
@@ -1150,6 +1493,7 @@ function navigate(sectionId) {
       goals: 'Daily Goals',
       habits: 'Habit Tracker',
       timetable: 'Weekly Timetable',
+      'today-workout': 'Today Workout',
       stats: 'Statistics',
       rewards: 'Achievements & Rewards',
       calendar: 'Calendar',
@@ -1158,21 +1502,36 @@ function navigate(sectionId) {
     topSecName.textContent = titles[sectionId] || sectionId;
   }
 
-  if (sectionId === 'dashboard')  renderDashboard();
-  if (sectionId === 'goals')      renderGoals();
-  if (sectionId === 'habits')     renderHabits();
+  if (sectionId === 'dashboard')     renderDashboard();
+  if (sectionId === 'goals')         renderGoals();
+  if (sectionId === 'habits')        renderHabits();
   if (sectionId === 'timetable') {
     if (currentTtSubview === 'grid') renderWeeklyGridTimetable(currentTtGridFilter);
     else if (currentTtSubview === 'timeline') renderTimetableSection();
     else if (currentTtSubview === 'workout') renderWorkoutPlan();
     else if (currentTtSubview === 'wellness') renderWellnessGuide();
   }
+  if (sectionId === 'today-workout') renderTodayWorkoutWidget();
   if (sectionId === 'stats')      renderStats();
   if (sectionId === 'rewards')    renderRewards();
   if (sectionId === 'calendar')   renderCalendar();
   if (sectionId === 'profile')    renderProfileSection();
   closeSidebar();
 }
+
+function navigateBack() {
+  while (navHistory.length > 0) {
+    const prev = navHistory.pop();
+    if (prev && prev !== currentSection) {
+      navigate(prev, { isBack: true });
+      return;
+    }
+  }
+  if (currentSection !== 'dashboard') {
+    navigate('dashboard', { isBack: true });
+  }
+}
+window.navigateBack = navigateBack;
 
 navItems.forEach(n => n.addEventListener('click', e => {
   e.preventDefault();
@@ -1365,7 +1724,7 @@ function renderDashboard() {
         labels,
         datasets: [{
           data,
-          backgroundColor: data.map(v => v === 100 ? '#4c7349' : '#183224'),
+          backgroundColor: data.map(v => v === 100 ? '#5fa69d' : 'rgba(217, 155, 82, 0.72)'),
           borderRadius: 8,
           borderSkipped: false,
         }]
@@ -1378,8 +1737,8 @@ function renderDashboard() {
           tooltip: { callbacks: { label: c => c.raw + '% complete' } }
         },
         scales: {
-          y: { min: 0, max: 100, grid: { color: 'rgba(0,0,0,0.04)' }, ticks: { color: '#889886', font: { weight: '600' }, callback: v => v + '%' } },
-          x: { grid: { display: false }, ticks: { color: '#4a5b48', font: { weight: '600' } } }
+          y: { min: 0, max: 100, grid: { color: 'rgba(255,250,245,0.07)' }, ticks: { color: '#a8a096', font: { weight: '600' }, callback: v => v + '%' } },
+          x: { grid: { display: false }, ticks: { color: '#a8a096', font: { weight: '600' } } }
         }
       }
     });
@@ -1511,7 +1870,7 @@ function renderDashboardHabitsCard() {
       <div class="th-name">Habit</div>
       <div class="th-days">
         ${week.dates.map(d => `
-          <span class="${d.isToday ? 'col-head-today' : ''}" style="${d.isToday ? 'color:var(--forest); font-weight:800;' : ''}" title="${d.fullName}${d.isToday ? ' (Today)' : ''}">
+          <span class="${d.isToday ? 'col-head-today' : ''}" style="${d.isToday ? 'color:var(--accent-amber-soft); font-weight:800;' : ''}" title="${d.fullName}${d.isToday ? ' (Today)' : ''}">
             ${d.letter}
           </span>
         `).join('')}
@@ -2287,15 +2646,15 @@ const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Frid
 const DAY_ABBR  = { Sunday: 'Sun', Monday: 'Mon', Tuesday: 'Tue', Wednesday: 'Wed', Thursday: 'Thu', Friday: 'Fri', Saturday: 'Sat' };
 
 const CATEGORY_COLORS = {
-  Study:    '#2563eb',
-  College:  '#8b5cf6',
-  Coding:   '#7c3aed',
-  Exercise: '#ff5500',
-  Rest:     '#10b981',
-  Play:     '#ec4899',
-  Dinner:   '#f59e0b',
-  Work:     '#06b6d4',
-  Sleep:    '#64748b',
+  Study:    '#b8afa4',
+  College:  '#9e8f80',
+  Coding:   '#d49b56',
+  Exercise: '#c4835a',
+  Rest:     '#5a9e95',
+  Play:     '#c7a489',
+  Dinner:   '#c99c5e',
+  Work:     '#8b959b',
+  Sleep:    '#6e6a66',
 };
 
 function getSlotColor(cat, task = '') {
@@ -2309,7 +2668,7 @@ function getSlotColor(cat, task = '') {
   if (t.includes('play')) return CATEGORY_COLORS.Play;
   if (t.includes('dinner') || t.includes('lunch') || t.includes('meal')) return CATEGORY_COLORS.Dinner;
   if (t.includes('sleep')) return CATEGORY_COLORS.Sleep;
-  return '#2563eb';
+  return '#b8afa4';
 }
 
 // ── EXCEL STUDENT PLAN CONSTANTS (From My Complete Weekly Student Plan.xlsx) ──
@@ -3347,6 +3706,8 @@ let currentTtDay = DAY_NAMES[new Date().getDay()];
 let currentTtViewDay = DAY_NAMES[new Date().getDay()];
 
 function seedDefaultTimetable(force = false) {
+  if (!force && state.timetableReset) return;
+  if (force) state.timetableReset = false;
   const hasFullExcelTimetable = state.timetable &&
                                 state.timetable.Monday &&
                                 state.timetable.Monday.length >= 18 &&
@@ -3663,9 +4024,6 @@ function renderWeeklyGridTimetable(filterCat = 'all') {
   const container = document.getElementById('ttGridWrapper');
   if (!container) return;
 
-  // Render the dedicated Today Workout & Grooming companion widget above the table!
-  renderTodayWorkoutWidget();
-
   const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
   const todayMonIndex = (new Date().getDay() + 6) % 7; // 0 = Mon, ..., 6 = Sun
   const currentDayName = days[todayMonIndex];
@@ -3715,48 +4073,16 @@ function renderWeeklyGridTimetable(filterCat = 'all') {
       const isMatch = (filterCat === 'all' || cat.toLowerCase() === filterCat.toLowerCase() || (filterCat === 'Study' && cat.toLowerCase() === 'college'));
       const dimClass = isMatch ? '' : 'grid-cell-dimmed';
 
-      state.timetableChecks = state.timetableChecks || {};
-      const isDone = !!(state.timetableChecks[`${dayDateKey}_${slot.id}`] || state.timetableChecks[`${day}_${slot.id}`]);
-      const isExpired = isToday && isSlotTimeExpired(slot.time);
-
-      let statusBadge = '';
-      let statusCardClass = '';
-      let actionBtn = '';
-
-      if (isDone) {
-        statusCardClass = 'card-done';
-        statusBadge = `<span class="grid-cell-status-badge done" title="Finished ✓ (Locked)"><span class="status-sym">✓</span> Finished</span>`;
-      } else if (isPast) {
-        // PREVIOUS DAY UNCOMPLETED: STRICT WRONG SYMBOL ✕
-        statusCardClass = 'card-missed';
-        statusBadge = `<span class="grid-cell-status-badge missed" title="Missed ✕ (Previous day unfinished - Locked)"><span class="status-sym">✕</span> Missed</span>`;
-      } else if (isToday) {
-        if (isExpired) {
-          // TODAY EXPIRED UNCOMPLETED: STRICT WRONG SYMBOL ✕
-          statusCardClass = 'card-missed';
-          statusBadge = `<span class="grid-cell-status-badge missed" title="Missed ✕ (Time expired today - Locked)"><span class="status-sym">✕</span> Missed</span>`;
-        } else {
-          // TODAY ACTIVE/UPCOMING
-          statusBadge = `<span class="grid-cell-status-badge" style="background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd;">Active</span>`;
-          actionBtn = `<button type="button" class="grid-cell-check-btn" onclick="event.stopPropagation(); toggleTimetableSlot('${slot.id}', '${day}', '${dayDateKey}')" title="Click to finish slot and lock">○ Finish</button>`;
-        }
-      } else {
-        // FUTURE
-        statusBadge = `<span class="grid-cell-status-badge" style="background:var(--sage-light); color:var(--text-muted); opacity:0.75;">Scheduled</span>`;
-      }
-
       html += `
         <td class="${isToday ? 'col-today' : ''}">
-          <div class="grid-cell-card ${dimClass} ${statusCardClass}" style="--cell-color: ${color};" onclick="openTtModal('${slot.id}', '${day}')" title="${escHtml(slot.task)}">
+          <div class="grid-cell-card ${dimClass}" style="--cell-color: ${color};" onclick="openTtModal('${slot.id}', '${day}')" title="${escHtml(slot.task)}">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:3px; gap:4px;">
               <span class="grid-cell-time">${escHtml(slot.time)}</span>
-              ${statusBadge}
             </div>
             <span class="grid-cell-task">${escHtml(slot.task)}</span>
             ${slot.details ? `<span class="grid-cell-sub">${escHtml(slot.details)}</span>` : ''}
             <div style="display:flex; justify-content:space-between; align-items:center; margin-top:4px; gap:4px;">
               <span class="grid-cell-badge" style="background:${dimColor}; color:${color};">${escHtml(cat)}</span>
-              ${actionBtn}
             </div>
           </div>
         </td>
@@ -3798,49 +4124,9 @@ function renderTimetableSection() {
     return;
   }
 
-  const dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-  const viewDayIndex = dayNames.indexOf(currentTtViewDay);
-  const todayMonIndex = (new Date().getDay() + 6) % 7;
-  const isPastViewDay = (viewDayIndex < todayMonIndex);
-  const isTodayViewDay = (viewDayIndex === todayMonIndex);
-  const weekInfo = getCurrentWeekDates();
-  const viewDayDateKey = (viewDayIndex >= 0 && weekInfo.dates[viewDayIndex]) ? weekInfo.dates[viewDayIndex].dateKey : todayKey();
-
   timelineContainer.innerHTML = rows.map(row => {
     const color = getSlotColor(row.category, row.task);
     const cat = row.category || 'Study';
-    state.timetableChecks = state.timetableChecks || {};
-    const isDone = !!(state.timetableChecks[`${viewDayDateKey}_${row.id}`] || state.timetableChecks[`${currentTtViewDay}_${row.id}`]);
-    const isExpired = isTodayViewDay && isSlotTimeExpired(row.time);
-
-    let statusBadge = '';
-    let actionButtons = '';
-
-    if (isDone) {
-      statusBadge = '<span class="grid-cell-status-badge done" style="margin-left:8px;"><span class="status-sym">✓</span> Finished</span>';
-      actionButtons = '<span style="font-size:12px; color:#15803d; font-weight:700;">Locked ✓</span>';
-    } else if (isPastViewDay) {
-      statusBadge = '<span class="grid-cell-status-badge missed" style="margin-left:8px;"><span class="status-sym">✕</span> Missed</span>';
-      actionButtons = '<span style="font-size:12px; color:#dc2626; font-weight:700;">Missed ✕ (Locked)</span>';
-    } else if (isTodayViewDay) {
-      if (isExpired) {
-        statusBadge = '<span class="grid-cell-status-badge missed" style="margin-left:8px;"><span class="status-sym">✕</span> Missed</span>';
-        actionButtons = '<span style="font-size:12px; color:#dc2626; font-weight:700;">Expired ✕ (Locked)</span>';
-      } else {
-        statusBadge = '<span class="grid-cell-status-badge" style="background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd; margin-left:8px;">Active</span>';
-        actionButtons = `
-          <button class="btn-primary btn-sm" onclick="toggleTimetableSlot('${row.id}', '${currentTtViewDay}', '${viewDayDateKey}')">○ Finish</button>
-          <button class="btn-secondary btn-sm" onclick="openTtModal('${row.id}', '${currentTtViewDay}')">Edit</button>
-          <button class="btn-icon danger" onclick="deleteTimetableRow('${row.id}', '${currentTtViewDay}')" title="Delete">✕</button>
-        `;
-      }
-    } else {
-      statusBadge = '<span class="grid-cell-status-badge" style="background:var(--sage-light); color:var(--text-muted); opacity:0.75; margin-left:8px;">Scheduled</span>';
-      actionButtons = `
-        <button class="btn-secondary btn-sm" onclick="openTtModal('${row.id}', '${currentTtViewDay}')">Edit</button>
-        <button class="btn-icon danger" onclick="deleteTimetableRow('${row.id}', '${currentTtViewDay}')" title="Delete">✕</button>
-      `;
-    }
 
     return `
       <div class="tt-timeline-slot" style="--slot-color: ${color};">
@@ -3848,13 +4134,13 @@ function renderTimetableSection() {
         <div class="tt-task-box">
           <div class="tt-task-title" style="display:flex; align-items:center;">
             <span>${escHtml(row.task)}</span>
-            ${statusBadge}
           </div>
           ${row.details ? `<div style="font-size:12px;color:var(--text-muted);margin-top:2px;">${escHtml(row.details)}</div>` : ''}
           <div class="tt-task-cat"><span style="color:${color}">●</span> ${cat}</div>
         </div>
         <div class="tt-slot-actions">
-          ${actionButtons}
+          <button class="btn-secondary btn-sm" onclick="openTtModal('${row.id}', '${currentTtViewDay}')">Edit</button>
+          <button class="btn-icon danger" onclick="deleteTimetableRow('${row.id}', '${currentTtViewDay}')" title="Delete">✕</button>
         </div>
       </div>
     `;
@@ -4265,8 +4551,8 @@ function renderStats() {
       labels: ['Completed', 'Pending'],
       datasets: [{
         data: goals.length ? [done, pending] : [1, 0],
-        backgroundColor: ['#10b981', '#e2e8f0'],
-        borderColor: ['#ffffff', '#ffffff'],
+        backgroundColor: ['#5fa69d', 'rgba(255, 250, 245, 0.11)'],
+        borderColor: ['rgba(28, 25, 23, 0.85)', 'rgba(28, 25, 23, 0.85)'],
         borderWidth: 3,
       }]
     },
@@ -4275,7 +4561,7 @@ function renderStats() {
       maintainAspectRatio: false,
       cutout: '70%',
       plugins: {
-        legend: { labels: { color: '#475569', font: { weight: '600' } } },
+        legend: { labels: { color: '#d6cfc7', font: { weight: '600' } } },
         tooltip: { callbacks: { label: c => `${c.label}: ${c.raw}` } }
       }
     }
@@ -4303,7 +4589,7 @@ function renderStats() {
       datasets: [{
         label: 'Completion %',
         data: wData,
-        backgroundColor: wData.map(v => v === 100 ? '#10b981' : '#2563eb'),
+        backgroundColor: wData.map(v => v === 100 ? '#5fa69d' : 'rgba(217, 155, 82, 0.74)'),
         borderRadius: 8,
         borderSkipped: false,
       }]
@@ -4313,8 +4599,8 @@ function renderStats() {
       maintainAspectRatio: false,
       plugins: { legend: { display: false } },
       scales: {
-        y: { min: 0, max: 100, grid: { color: '#f1f5f9' }, ticks: { color: '#94a3b8', font: { weight: '600' }, callback: v => v + '%' } },
-        x: { grid: { display: false }, ticks: { color: '#64748b', font: { weight: '600' } } }
+        y: { min: 0, max: 100, grid: { color: 'rgba(255, 250, 245, 0.07)' }, ticks: { color: '#a8a096', font: { weight: '600' }, callback: v => v + '%' } },
+        x: { grid: { display: false }, ticks: { color: '#a8a096', font: { weight: '600' } } }
       }
     }
   });
@@ -4339,21 +4625,21 @@ function renderStats() {
       datasets: [{
         label: 'Daily %',
         data: mData,
-        borderColor: '#2563eb',
+        borderColor: '#d99b52',
         borderWidth: 2.5,
-        backgroundColor: 'rgba(37, 99, 235, 0.08)',
+        backgroundColor: 'rgba(217, 155, 82, 0.14)',
         fill: true,
         tension: 0.4,
         pointRadius: 3,
-        pointBackgroundColor: '#2563eb',
+        pointBackgroundColor: '#e8c391',
       }]
     },
     options: {
       responsive: true,
       plugins: { legend: { display: false } },
       scales: {
-        y: { min: 0, max: 100, grid: { color: '#f1f5f9' }, ticks: { color: '#94a3b8', font: { weight: '600' }, callback: v => v + '%' } },
-        x: { grid: { display: false }, ticks: { color: '#64748b', font: { weight: '600' }, maxTicksLimit: 10 } }
+        y: { min: 0, max: 100, grid: { color: 'rgba(255, 250, 245, 0.07)' }, ticks: { color: '#a8a096', font: { weight: '600' }, callback: v => v + '%' } },
+        x: { grid: { display: false }, ticks: { color: '#a8a096', font: { weight: '600' }, maxTicksLimit: 10 } }
       }
     }
   });
@@ -4369,7 +4655,7 @@ function renderStats() {
     });
   });
 
-  const catColors = { Study: '#2563eb', Coding: '#8b5cf6', Exercise: '#ff5500', Personal: '#10b981', Other: '#f59e0b' };
+  const catColors = { Study: '#b8afa4', Coding: '#d99b52', Exercise: '#c4835a', Personal: '#5fa69d', Other: '#c7b59e' };
   const breakdown = document.getElementById('catBreakdown');
   breakdown.innerHTML = Object.entries(cats).map(([cat, [doneCount, total]]) => {
     const pct = total ? Math.round((doneCount / total) * 100) : 0;
@@ -4467,7 +4753,7 @@ function renderRewards() {
 // ── UTILITIES ────────────────────────────────────────────────────
 
 function catColor(cat) {
-  return { Study: '#2563eb', Coding: '#8b5cf6', Exercise: '#ff5500', Personal: '#10b981', Other: '#f59e0b' }[cat] || '#2563eb';
+  return { Study: '#b8afa4', Coding: '#d99b52', Exercise: '#c4835a', Personal: '#5fa69d', Other: '#c7b59e' }[cat] || '#b8afa4';
 }
 
 function refreshCurrent() {
@@ -4482,6 +4768,7 @@ document.addEventListener('keydown', e => {
     closeHabitModal();
     closeTtModal();
     closeAccountModal();
+    closeResetDataModal();
   }
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
     if (document.getElementById('goalModalOverlay').classList.contains('open')) {
@@ -4676,7 +4963,7 @@ function renderTodayWorkoutWidget(selectedDay = null) {
         <div class="today-widget-title">
           <span>${activeDay} Protocol: ${escHtml(plan.session)}</span>
           <span class="today-cat-badge">${escHtml(plan.type)}</span>
-          ${isRealToday ? '<span class="today-star-badge">★ Real Today</span>' : (isPastDay ? '<span class="today-cat-badge" style="background:#fee2e2; color:#dc2626; border:1px solid #fca5a5;">Past Day</span>' : '')}
+          ${isRealToday ? '<span class="today-star-badge">★ Real Today</span>' : (isPastDay ? '<span class="today-cat-badge past-day-badge">Past Day</span>' : '')}
         </div>
         <div class="today-widget-sub">Check off individual exercise sets/reps and verify grooming completion times with instant logs</div>
       </div>
@@ -4723,10 +5010,10 @@ function renderTodayWorkoutWidget(selectedDay = null) {
             } else if (isPastDay) {
               return `
                 <label class="today-exercise-item missed locked" title="Missed on ${activeDay} — Locked">
-                  <span class="exercise-missed-sym" style="color:#dc2626; font-size:14px; font-weight:900; margin-right:8px;">✕</span>
+                  <span class="exercise-missed-sym" style="color:#f87171; font-size:14px; font-weight:900; margin-right:8px;">✕</span>
                   <div class="exercise-info">
                     <span class="exercise-name">${escHtml(ex)}</span>
-                    <span class="exercise-tag" style="color:#dc2626; font-weight:700;">✕ Missed (Not completed)</span>
+                    <span class="exercise-tag" style="color:#f87171; font-weight:700;">✕ Missed (Not completed)</span>
                   </div>
                 </label>
               `;
@@ -4768,11 +5055,11 @@ function renderTodayWorkoutWidget(selectedDay = null) {
               </div>
             </div>
           ` : (isPastDay ? `
-            <div class="time-check-status-banner missed" style="background:#fee2e2; border:1.5px solid #fca5a5; color:#dc2626; border-radius:10px; padding:12px; display:flex; gap:10px; align-items:center;">
-              <span class="status-icon" style="color:#dc2626; font-size:18px; font-weight:900;">✕</span>
+            <div class="time-check-status-banner missed" style="background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.28); color:#fca5a5; border-radius:12px; padding:12px; display:flex; gap:10px; align-items:center;">
+              <span class="status-icon" style="color:#f87171; font-size:18px; font-weight:900;">✕</span>
               <div class="status-info">
-                <strong style="color:#dc2626;">Past Workout Session Missed</strong>
-                <span style="color:#991b1b; display:block; font-size:12px;">This day (${activeDay}) was not completed • Locked ✕</span>
+                <strong style="color:#fca5a5;">Past Workout Session Missed</strong>
+                <span style="color:rgba(252,165,165,0.8); display:block; font-size:12px;">This day (${activeDay}) was not completed • Locked ✕</span>
               </div>
             </div>
           ` : `
@@ -4815,10 +5102,10 @@ function renderTodayWorkoutWidget(selectedDay = null) {
             } else if (isPastDay) {
               return `
                 <label class="today-exercise-item missed locked" title="Missed on ${activeDay} — Locked">
-                  <span class="exercise-missed-sym" style="color:#dc2626; font-size:14px; font-weight:900; margin-right:8px;">✕</span>
+                  <span class="exercise-missed-sym" style="color:#f87171; font-size:14px; font-weight:900; margin-right:8px;">✕</span>
                   <div class="exercise-info">
                     <span class="exercise-name">${escHtml(gm.text)}</span>
-                    <span class="exercise-tag" style="color:#dc2626; font-weight:700;">✕ Missed (Not verified)</span>
+                    <span class="exercise-tag" style="color:#f87171; font-weight:700;">✕ Missed (Not verified)</span>
                   </div>
                 </label>
               `;
@@ -4856,11 +5143,11 @@ function renderTodayWorkoutWidget(selectedDay = null) {
               </div>
             </div>
           ` : (isPastDay ? `
-            <div class="time-check-status-banner missed" style="background:#fee2e2; border:1.5px solid #fca5a5; color:#dc2626; border-radius:10px; padding:12px; display:flex; gap:10px; align-items:center;">
-              <span class="status-icon" style="color:#dc2626; font-size:18px; font-weight:900;">✕</span>
+            <div class="time-check-status-banner missed" style="background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.28); color:#fca5a5; border-radius:12px; padding:12px; display:flex; gap:10px; align-items:center;">
+              <span class="status-icon" style="color:#f87171; font-size:18px; font-weight:900;">✕</span>
               <div class="status-info">
-                <strong style="color:#dc2626;">Past Grooming Session Missed</strong>
-                <span style="color:#991b1b; display:block; font-size:12px;">This day (${activeDay}) was not recorded • Locked ✕</span>
+                <strong style="color:#fca5a5;">Past Grooming Session Missed</strong>
+                <span style="color:rgba(252,165,165,0.8); display:block; font-size:12px;">This day (${activeDay}) was not recorded • Locked ✕</span>
               </div>
             </div>
           ` : `
@@ -5064,6 +5351,9 @@ function saveProfileSettings(e) {
   });
 
   saveState();
+  if (FlowTrackDB.connected && state.user && state.user.username) {
+    FlowTrackDB.updateProfile(state.user);
+  }
   renderUserIdentity();
   updateSidebarUserProfile();
   showToast('Profile and username saved successfully! ✨');
@@ -5104,6 +5394,9 @@ function savePinSettings(e) {
     });
   }
   saveState();
+  if (FlowTrackDB.connected && state.user && state.user.username) {
+    FlowTrackDB.updatePin(state.user.username, newPin);
+  }
   if (document.getElementById('secCurrentPin')) document.getElementById('secCurrentPin').value = '';
   if (document.getElementById('secNewPin')) document.getElementById('secNewPin').value = '';
   if (document.getElementById('secConfirmPin')) document.getElementById('secConfirmPin').value = '';
@@ -5229,7 +5522,7 @@ async function showDatabaseModal() {
               : `<span style="width:28px;height:28px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;background:var(--sage-light);font-size:14px;">${u.avatar || '🌱'}</span>`;
 
             html += `
-              <div style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:${isCurrent ? 'var(--sage-light)' : '#fbfcfb'}; border:1px solid ${isCurrent ? 'var(--forest-subtle, #52796f)' : 'var(--border-subtle, #e0ede5)'}; border-radius:8px;">
+              <div style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:${isCurrent ? 'rgba(217,155,82,0.12)' : 'rgba(255,250,245,0.04)'}; border:1px solid ${isCurrent ? 'rgba(217,155,82,0.35)' : 'rgba(255,250,245,0.08)'}; border-radius:10px;">
                 <div style="display:flex; align-items:center; gap:10px;">
                   ${avatarHtml}
                   <div>
@@ -5241,7 +5534,7 @@ async function showDatabaseModal() {
                   </div>
                 </div>
                 <div style="text-align:right;">
-                  <span style="font-size:10.5px; color:var(--forest); font-family:monospace; background:rgba(82,121,111,0.1); padding:2px 6px; border-radius:4px;">SQLite ID #${u.id}</span>
+                  <span style="font-size:10.5px; color:var(--accent-teal-soft); font-family:monospace; background:rgba(90,158,149,0.14); border:1px solid rgba(90,158,149,0.28); padding:2px 7px; border-radius:6px;">SQLite ID #${u.id}</span>
                 </div>
               </div>
             `;
@@ -5262,7 +5555,7 @@ async function showDatabaseModal() {
     }
     if (userListEl) {
       userListEl.innerHTML = `
-        <div style="padding:10px; background:#fff7ed; border-radius:8px; font-size:12px; color:#c2410c; line-height:1.4;">
+        <div style="padding:12px; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.22); border-radius:10px; font-size:12px; color:#fcd34d; line-height:1.5;">
           <strong>Database Server is not active!</strong><br>
           Double click <code>start_server.bat</code> in your project folder to start the SQLite backend on <code>http://localhost:5000</code>.
         </div>
@@ -5281,7 +5574,8 @@ async function syncWithDatabase() {
     await FlowTrackDB.checkStatus();
   }
   if (!FlowTrackDB.connected) {
-    showToast('⚠️ SQLite server is offline. Run start_server.bat to sync.');
+    await saveState();
+    showToast('Changes saved locally.');
     return;
   }
   try {
@@ -5300,7 +5594,7 @@ async function syncWithDatabase() {
       });
       // 2. Sync master state
       await FlowTrackDB.saveState(state.user.username, state);
-      showToast('✅ All data synchronized with SQLite database (flowtrack.db)!');
+      showToast('Your data has been synchronized.');
       // Refresh modal user list if open
       const overlay = document.getElementById('dbModalOverlay');
       if (overlay && overlay.classList.contains('active')) {

@@ -1,1 +1,2 @@
-# FlowTrack uses Python 3 standard library modules (zero external pip packages required)
+# PostgreSQL driver for Cloud / Render deployment (local SQLite uses Python stdlib)
+psycopg2-binary>=2.9.9
