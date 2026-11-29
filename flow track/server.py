@@ -38,7 +38,7 @@ def get_db():
     return db.get_connection()
 
 
-def init_db_if_needed()
+def init_db_if_needed():
 
 # ── REAL-TIME CROSS-DEVICE SYNC PUB/SUB HUB ─────────────────────────────────
 _SYNC_LOCK = threading.Lock()
