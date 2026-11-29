@@ -1,0 +1,18 @@
+databases:
+  - name: flowtracker-db
+    databaseName: flowtracker
+    user: flowtracker_user
+    plan: free
+
+services:
+  - type: web
+    name: flowtracker
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: flowtracker-db
+          property: connectionString

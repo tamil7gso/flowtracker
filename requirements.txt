@@ -1,0 +1,2 @@
+# PostgreSQL driver for Cloud / Render deployment (local SQLite uses Python stdlib)
+psycopg2-binary>=2.9.9
